@@ -538,7 +538,7 @@ static const uint32_t EVAL_N_WEIGHT = 226315;
  *  Overridable at build time, e.g. `DFLAGS=-DEVAL_LATENT_VECTOR_DIM=8`. 0 disables the FM
  *  interaction term entirely, degenerating to the original, stock-Edax-compatible linear model. */
 #ifndef EVAL_LATENT_VECTOR_DIM
-#define EVAL_LATENT_VECTOR_DIM 32
+#define EVAL_LATENT_VECTOR_DIM 64
 #endif
 
 /** number of FM phases */
