@@ -42,6 +42,14 @@ ifneq ($(ARCH),)
     CFLAGS += -march=$(ARCH)
 endif
 
+# The latent dimension and the latent vector reduction must match the evaluation file.
+ifdef LATENT_DIM
+    CFLAGS += -DEVAL_LATENT_VECTOR_DIM=$(LATENT_DIM)
+endif
+ifdef LATENT_VECTOR_REDUCTION
+    CFLAGS += -DEVAL_LATENT_VECTOR_REDUCTION=1
+endif
+
 # EXE
 EXE = wEdax-$(ARCH).exe
 
@@ -55,7 +63,7 @@ help:
 	@echo ""
 	@echo "To compile Edax for Windows using Clang:"
 	@echo ""
-	@echo " make -f Makefile-windows target [ARCH=cpu]"
+	@echo " make -f Makefile-clang-windows.mk target [ARCH=cpu]"
 	@echo ""
 	@echo "Targets:"
 	@echo "   build      Build optimized version"
@@ -79,7 +87,7 @@ build:
 
 pgo-build:
 	@echo "building edax with pgo..."
-	$(MAKE) -f Makefile-windows clean
+	$(MAKE) -f Makefile-clang-windows.mk clean
 	$(CC) $(CFLAGS) $(PGO_GEN) $(DFLAGS) all.c -o $(BIN)/$(EXE) $(LIBS)
 	cd $(BIN) && $(EXE) -l 60 -bench 10 -n 1
 	if exist $(BIN)\book.pgo del $(BIN)\book.pgo
@@ -93,14 +101,14 @@ pgo-rebuild:
 
 prof:
 	@echo "building edax for profiling..."
-	$(MAKE) -f Makefile-windows ARCH=$(ARCH) BUILD=profile build
+	$(MAKE) -f Makefile-clang-windows.mk ARCH=$(ARCH) BUILD=profile build
 
 cov:
 	@echo "building edax for coverage..."
-	$(MAKE) -f Makefile-windows ARCH=$(ARCH) BUILD=coverage build
+	$(MAKE) -f Makefile-clang-windows.mk ARCH=$(ARCH) BUILD=coverage build
 
 debug:
-	$(MAKE) -f Makefile-windows ARCH=$(ARCH) BUILD=debug build
+	$(MAKE) -f Makefile-clang-windows.mk ARCH=$(ARCH) BUILD=debug build
 
 clean:
 	del /Q /F pgopti* *.dyn *.gc* *~ *.o *.prof*

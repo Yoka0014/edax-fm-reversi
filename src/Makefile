@@ -93,6 +93,14 @@ ifeq ($(CC),gcc)
 
 endif
 
+# The latent dimension and the latent vector reduction must match the evaluation file.
+ifdef LATENT_DIM
+	CFLAGS += -DEVAL_LATENT_VECTOR_DIM=$(LATENT_DIM)
+endif
+ifdef LATENT_VECTOR_REDUCTION
+	CFLAGS += -DEVAL_LATENT_VECTOR_REDUCTION=1
+endif
+
 #EXE & LIBS
 ifeq ($(OS),linux)
 	EXE = lEdax-$(ARCH)

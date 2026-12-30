@@ -35,7 +35,7 @@ up to the integer-arithmetic approximation introduced by the $128$ factor.
 |--------|-------|-------------|
 | $N$ | 46 | number of board features |
 | $K$ | 32 | latent vector dimension |
-| $q_s$ | 128 | quantization scale factor |
+| $q_s$ | 64 | quantization scale factor |
 | — | 892134 | total number of latent vector rows |
 
 ### Evaluation weight file format
@@ -43,7 +43,8 @@ up to the integer-arithmetic approximation introduced by the $128$ factor.
 The weight file (`eval.dat`) extends the original Edax format by appending the latent vectors immediately after the linear weights:
 
 ```
-[Edax file header]
+[Edax file header, version 2]
+[Latent vector reduction flag: int32, 1 or 0]
 [Linear weights: EVAL_N_PLY × packed int16 weight blocks]
 [Latent vectors: EVAL_N_LATENT_VECTOR × EVAL_LATENT_VECTOR_DIM bytes, player side]
 ```
@@ -63,10 +64,10 @@ mkdir -p bin
 cd src
 
 # Windows (x86-64-v4: AVX-512, recommended for modern Intel/AMD CPUs)
-make --makefile=Makefile-clang-windows build ARCH=x86-64-v4
+make --makefile=Makefile-clang-windows.mk build ARCH=x86-64-v4
 
 # Windows (x86-64-v3: AVX2, for CPUs without AVX-512)
-make --makefile=Makefile-clang-windows build ARCH=x86-64-v3
+make --makefile=Makefile-clang-windows.mk build ARCH=x86-64-v3
 
 # e.g. macOS (Apple Silicon)
 make pgo-build ARCH=armv8-5a COMP=clang OS=osx

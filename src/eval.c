@@ -21,7 +21,9 @@
 #include "move.h"
 #include "util.h"
 
+#if USE_SIMD && (defined(__AVX2__) || defined(__AVX512BW__))
 #include <immintrin.h>
+#endif
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
@@ -441,61 +443,15 @@ const Feature EVAL_FEATURE[] = {
     }}
 };
 
-typedef enum {
-    CORNER_3X3 = 0,
-    CORNER_EDGE_X = 1,
-    EDGE_2X = 2,
-    BLOCK_AND_CORNER = 3,
-    LINE_2 = 4,
-    LINE_3 = 5,
-    LINE_4 = 6,
-    DIAG_8 = 7,
-    DIAG_7 = 8,
-    DIAG_6 = 9,
-    DIAG_5 = 10,
-    DIAG_4 = 11
-} PatternLabel;
-
-/** Number of pattern types above. A #define (not an enum member) so it is usable directly as a
- *  preprocessor token, e.g. inside #pragma GCC unroll via the STRINGIFY trick below. */
 #define NUM_PATTERN_TYPES 12
-
-#define STRINGIFY_(x) #x
-#define STRINGIFY(x) STRINGIFY_(x)   // double layer forces macro-expansion of x before stringizing
-
-/** Fully unroll the (always NUM_PATTERN_TYPES-iteration) per-pattern FM loop so that
- *  PATTERN_NUM_SYMS[p]/ACTIVE_FM_PATTERNS[p] become compile-time-constant per unrolled copy,
- *  letting the compiler dead-code-eliminate disabled patterns entirely. */
-#if defined(__clang__)
-    #define UNROLL_PATTERN_LOOP _Pragma("clang loop unroll(full)")
-#elif defined(__GNUC__)
-    #define UNROLL_PATTERN_LOOP _Pragma(STRINGIFY(GCC unroll NUM_PATTERN_TYPES))
-#else
-    #define UNROLL_PATTERN_LOOP
-#endif
-
-/**
- * Patterns used for FM interactions (1 = active, 0 = removed)
- */
-static const int ACTIVE_FM_PATTERNS[NUM_PATTERN_TYPES] = {
-    1, // CORNER_3X3
-    1, // CORNER_EDGE_X
-    1, // EDGE_2X
-    1, // BLOCK_AND_CORNER
-    1, // LINE_2
-    1, // LINE_3
-    1, // LINE_4
-    1, // DIAG_8
-    1, // DIAG_7
-    1, // DIAG_6
-    1, // DIAG_5
-    1  // DIAG_4
-};
 
 /** Number of symmetrical patterns for each pattern type */
 static const int PATTERN_NUM_SYMS[NUM_PATTERN_TYPES] = {
     4, 4, 4, 4, 4, 4, 4, 2, 4, 4, 4, 4
 };
+
+/** the features of Edax but the last one, which is the bias */
+#define EVAL_N_PATTERN_INSTANCE 46
 
 // ==========================================================
 
@@ -541,6 +497,17 @@ static const uint32_t EVAL_N_WEIGHT = 226315;
 #define EVAL_LATENT_VECTOR_DIM 32
 #endif
 
+/** Set to 1 for an evaluation file of a model trained with the latent vector reduction. Such a model ties the
+ *  latent vectors of symmetric features, so its linear weights hold -0.5 * sum_i ||v_i||^2 and the interaction
+ *  term must not subtract it again. */
+#ifndef EVAL_LATENT_VECTOR_REDUCTION
+#define EVAL_LATENT_VECTOR_REDUCTION 0
+#endif
+
+#if EVAL_LATENT_VECTOR_REDUCTION && EVAL_LATENT_VECTOR_DIM == 0
+#error "The latent vector reduction needs a latent dimension above 0"
+#endif
+
 /** number of FM phases */
 #define EVAL_N_FM_PHASE 1
 
@@ -553,8 +520,11 @@ static uint32_t EVAL_N_LATENT_VECTOR = 0;
 /** per-location feature offset (only array size is specified as it is computed dynamically) */
 static uint32_t LATENT_VECTOR_OFFSET[47];
 
+/** the linear weights are in the unit of 1 / EVAL_QUANT_SCALE_WEIGHT discs */
+#define EVAL_QUANT_SCALE_WEIGHT 128
+
 /** quantization scale of latent vectors */
-static const uint32_t EVAL_QUANT_SCALE_LATENT_VECTOR = 128;
+#define EVAL_QUANT_SCALE_LATENT_VECTOR 64
 
 /** number of plies */
 static const uint32_t EVAL_N_PLY = 61;
@@ -662,6 +632,7 @@ void eval_open(const char* file)
     uint32_t edax_header, eval_header;
     uint32_t version, release, build;
     double date;
+    int32_t file_reduction = 0;
     uint32_t ply, i, j, k, r, offset;
     FILE* f;
     int16_t *w = NULL;
@@ -673,6 +644,7 @@ void eval_open(const char* file)
 
     if (EVAL_LOADED++) return;
 
+    // ply 0 and ply 60 fall outside the formula below
     int max_phase = 59;
     int moves_per_fm_phase = (max_phase + EVAL_N_FM_PHASE - 1) / EVAL_N_FM_PHASE;
     for (ply = 0; ply <= 60; ply++) {
@@ -730,6 +702,16 @@ void eval_open(const char* file)
         release = bswap_32(release);
         build = bswap_32(build);
     }
+
+#if EVAL_LATENT_VECTOR_DIM > 0
+    // A file of another header version can have the expected length but latent vectors of another
+    // quantization scale.
+    if (version != 2) fatal_error("%s has header version %u, but an FM evaluation file needs version 2\n", file, version);
+
+    r = fread(&file_reduction, sizeof (int32_t), 1, f);
+    if (r != 1) fatal_error("Cannot read the latent vector reduction flag from %s\n", file);
+    if (edax_header == XADE) file_reduction = (int32_t) bswap_32((uint32_t) file_reduction);
+#endif
 
     // Weights : read & unpacked them
     for (ply = 0; ply < EVAL_N_PLY; ply++) {
@@ -822,62 +804,36 @@ void eval_open(const char* file)
 
 #if EVAL_LATENT_VECTOR_DIM > 0
     EVAL_N_LATENT_VECTOR = 0;
-    int f_idx = 0;
-    for (int p = 0; p < NUM_PATTERN_TYPES; p++) {
-        int num_syms = PATTERN_NUM_SYMS[p];
-        if (ACTIVE_FM_PATTERNS[p]) {
-            for (int s = 0; s < num_syms; s++) {
-                LATENT_VECTOR_OFFSET[f_idx + s] = EVAL_N_LATENT_VECTOR;
-                EVAL_N_LATENT_VECTOR += EVAL_SIZE[p];
-            }
-        } else {
-            for (int s = 0; s < num_syms; s++) {
-                LATENT_VECTOR_OFFSET[f_idx + s] = 0;
-            }
+    for (int p = 0, i_instance = 0; p < NUM_PATTERN_TYPES; p++) {
+        for (int s = 0; s < PATTERN_NUM_SYMS[p]; s++, i_instance++) {
+            LATENT_VECTOR_OFFSET[i_instance] = EVAL_N_LATENT_VECTOR;
+            EVAL_N_LATENT_VECTOR += EVAL_SIZE[p];
         }
-        f_idx += num_syms;
     }
 
     // Load latent vectors by phase
     for (int phase = 0; phase < EVAL_N_FM_PHASE; phase++) {
-#if USE_SIMD && defined(__AVX512F__) && defined(__AVX512BW__) && EVAL_LATENT_VECTOR_DIM % 32 == 0
-        EVAL_LATENT_VECTOR[0][phase] = (int8_t*)aligned_alloc(64, EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
-        EVAL_LATENT_VECTOR[1][phase] = (int8_t*)aligned_alloc(64, EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
-#elif USE_SIMD && defined __AVX2__ && EVAL_LATENT_VECTOR_DIM % 16 == 0
-        EVAL_LATENT_VECTOR[0][phase] = (int8_t*)aligned_alloc(32, EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
-        EVAL_LATENT_VECTOR[1][phase] = (int8_t*)aligned_alloc(32, EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
-#else
-        EVAL_LATENT_VECTOR[0][phase] = (int8_t*)malloc(EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
-        EVAL_LATENT_VECTOR[1][phase] = (int8_t*)malloc(EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
-#endif
+        const size_t size = adjust_size(64, (size_t) EVAL_N_LATENT_VECTOR * EVAL_LATENT_VECTOR_DIM);
+        EVAL_LATENT_VECTOR[0][phase] = (int8_t*) aligned_alloc(64, size);
+        EVAL_LATENT_VECTOR[1][phase] = (int8_t*) aligned_alloc(64, size);
+        if (EVAL_LATENT_VECTOR[0][phase] == NULL || EVAL_LATENT_VECTOR[1][phase] == NULL) fatal_error("Cannot allocate latent vectors.\n");
 
         r = fread(EVAL_LATENT_VECTOR[0][phase], EVAL_LATENT_VECTOR_DIM, EVAL_N_LATENT_VECTOR, f);
         if (r != EVAL_N_LATENT_VECTOR) fatal_error("Cannot read latent vectors from %s\n", file);
-    }
 
-    uint32_t power3[] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049 };
-
-    for (int phase = 0; phase < EVAL_N_FM_PHASE; phase++) {
-        f_idx = 0;
-        for(int p = 0; p < NUM_PATTERN_TYPES; p++)
-        {
-            int num_syms = PATTERN_NUM_SYMS[p];
-            if (ACTIVE_FM_PATTERNS[p]) {
-                for(int s = 0; s < num_syms; s++) {
-                    uint32_t i = f_idx + s;
-                    uint32_t offset = LATENT_VECTOR_OFFSET[i] * EVAL_LATENT_VECTOR_DIM;
-                    uint32_t size = EVAL_F2X[i].n_square;
-                    uint32_t feature_max = power3[size];
-                    for(uint32_t feature = 0; feature < feature_max; feature++) {
-                        memcpy(
-                            EVAL_LATENT_VECTOR[1][phase] + offset + feature * EVAL_LATENT_VECTOR_DIM,
-                            EVAL_LATENT_VECTOR[0][phase] + offset + opponent_feature(feature, size) * EVAL_LATENT_VECTOR_DIM,
-                            EVAL_LATENT_VECTOR_DIM
-                        );
-                    }
+        // The file holds only the vectors of the side to move.
+        for (int p = 0, i_instance = 0; p < NUM_PATTERN_TYPES; p++) {
+            for (int s = 0; s < PATTERN_NUM_SYMS[p]; s++, i_instance++) {
+                const size_t offset = (size_t) LATENT_VECTOR_OFFSET[i_instance] * EVAL_LATENT_VECTOR_DIM;
+                const uint32_t n_square = EVAL_F2X[i_instance].n_square;
+                for (uint32_t feature = 0; feature < EVAL_SIZE[p]; feature++) {
+                    memcpy(
+                        EVAL_LATENT_VECTOR[1][phase] + offset + (size_t) feature * EVAL_LATENT_VECTOR_DIM,
+                        EVAL_LATENT_VECTOR[0][phase] + offset + (size_t) opponent_feature(feature, n_square) * EVAL_LATENT_VECTOR_DIM,
+                        EVAL_LATENT_VECTOR_DIM
+                    );
                 }
             }
-            f_idx += num_syms;
         }
     }
 #else
@@ -890,6 +846,14 @@ void eval_open(const char* file)
         EVAL_LATENT_VECTOR[1][phase] = NULL;
     }
 #endif
+
+    // A file made for another latent dimension can be long enough to load.
+    if (fgetc(f) != EOF) fatal_error("%s is longer than expected for latent dimension %d\n", file, EVAL_LATENT_VECTOR_DIM);
+
+    if (file_reduction != EVAL_LATENT_VECTOR_REDUCTION) {
+        fatal_error("%s is for a build %s the latent vector reduction, but this build is %s it\n",
+            file, file_reduction ? "with" : "without", EVAL_LATENT_VECTOR_REDUCTION ? "with" : "without");
+    }
 
     fclose(f);
     free(w);
@@ -1216,31 +1180,39 @@ void eval_pass(Eval *eval)
     eval_swap(eval);
 }
 
-#if USE_SIMD && (defined(__AVX2__) || (defined(__AVX512F__) && defined(__AVX512BW__)))
-int32_t hsum_epi32(__m256i v)
-{
-    __m128i v_low = _mm256_castsi256_si128(v);
-    __m128i v_high = _mm256_extracti128_si256(v, 1);
-    __m128i v128 = _mm_add_epi32(v_low, v_high);
-    v128 = _mm_hadd_epi32(v128, v128);
-    v128 = _mm_hadd_epi32(v128, v128);
-    return _mm_cvtsi128_si32(v128);
-}
+// A SIMD version is used only if the latent dimension is a multiple of the number of components it takes at a time.
+#if EVAL_LATENT_VECTOR_DIM > 0 && USE_SIMD && defined(__AVX512F__) && defined(__AVX512BW__) && EVAL_LATENT_VECTOR_DIM % 32 == 0
+    #define EVAL_FM_AVX512
+#elif EVAL_LATENT_VECTOR_DIM > 0 && USE_SIMD && defined(__AVX2__) && EVAL_LATENT_VECTOR_DIM % 16 == 0
+    #define EVAL_FM_AVX2
 #endif
 
-#if EVAL_LATENT_VECTOR_DIM >= 8
-    #if USE_SIMD && defined(__AVX512F__) && defined(__AVX512BW__)
-        #include "eval_fm_avx512.c"
-    #elif USE_SIMD && defined(__AVX2__)
-        #include "eval_fm_avx2.c"
-    #elif USE_SIMD && defined(__SSE2__)
-        #include "eval_fm_sse.c"
-    #endif
+// Unrolling a loop over the pattern instances makes the SLP vectorizer of clang compute the addresses of the
+// latent vectors in vector registers, which competes with the sums for the vector units and delays the loads.
+#if defined(__clang__)
+    #define NO_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+    #define NO_UNROLL
 #endif
+
+/** Halves are rounded away from zero, as the callers of eval_accumulate() round the score to discs. */
+static int64_t divide_round(const int64_t value, const int64_t divisor)
+{
+    const int64_t half = divisor / 2;
+    return (value >= 0 ? value + half : value - half) / divisor;
+}
 
 /**
  * @brief Scalar fallback for the FM second-order interaction term (any
  * EVAL_LATENT_VECTOR_DIM, no SIMD required).
+ *
+ * The identity sum_{i<j} <v_i, v_j> = 0.5 * sum_d ((sum_i v_i[d])^2 - sum_i v_i[d]^2) avoids the O(n^2) inner
+ * products over n pattern instances. The factor 0.5 is left to the caller, which rounds only once.
+ * With the latent vector reduction, the term has no sum_i v_i[d]^2.
+ *
+ * @param latent_vector Latent vectors of the side to move in the FM phase of the position.
+ * @param f Features of Edax.
+ * @return Twice the interaction term.
  */
 #if EVAL_LATENT_VECTOR_DIM == 0
 static int64_t eval_fm_scalar(const int8_t *latent_vector, const uint16_t *f)
@@ -1252,40 +1224,91 @@ static int64_t eval_fm_scalar(const int8_t *latent_vector, const uint16_t *f)
 #else
 static int64_t eval_fm_scalar(const int8_t *latent_vector, const uint16_t *f)
 {
-    int32_t sum_acc[EVAL_LATENT_VECTOR_DIM];
-    int32_t sq_sum_acc[EVAL_LATENT_VECTOR_DIM];
+    int32_t sum[EVAL_LATENT_VECTOR_DIM] = {0};
+    int32_t square_sum[EVAL_LATENT_VECTOR_DIM] = {0};
+    int64_t y = 0;
 
-    for (int32_t i = 0; i < EVAL_LATENT_VECTOR_DIM; i++) {
-        sum_acc[i] = 0;
-        sq_sum_acc[i] = 0;
-    }
-
-    int feature_idx = 0;
-
-    UNROLL_PATTERN_LOOP
-    for (int p = 0; p < NUM_PATTERN_TYPES; p++) {
-        int num_syms = PATTERN_NUM_SYMS[p];
-        if (ACTIVE_FM_PATTERNS[p]) {
-            for (int s = 0; s < num_syms; s++) {
-                int i = feature_idx + s;
-                uint16_t feature = f[i] - FEATURE_OFFSET[i];
-                const int8_t* lv = latent_vector + (LATENT_VECTOR_OFFSET[i] + feature) * EVAL_LATENT_VECTOR_DIM;
-                for (int32_t j = 0; j < EVAL_LATENT_VECTOR_DIM; j++) {
-                    sum_acc[j] += lv[j];
-                    sq_sum_acc[j] += lv[j] * lv[j];
-                }
-            }
+    for (int i = 0; i < EVAL_N_PATTERN_INSTANCE; i++) {
+        const int8_t *v = latent_vector + (size_t) (LATENT_VECTOR_OFFSET[i] + f[i] - FEATURE_OFFSET[i]) * EVAL_LATENT_VECTOR_DIM;
+        for (int d = 0; d < EVAL_LATENT_VECTOR_DIM; d++) {
+            sum[d] += v[d];
+#if !EVAL_LATENT_VECTOR_REDUCTION
+            square_sum[d] += v[d] * v[d];
+#endif
         }
-        feature_idx += num_syms;
     }
 
-    int32_t sum_sq = 0, sq_sum = 0;
-    for (int32_t i = 0; i < EVAL_LATENT_VECTOR_DIM; i++) {
-        sum_sq += sum_acc[i] * sum_acc[i];
-        sq_sum += sq_sum_acc[i];
+    for (int d = 0; d < EVAL_LATENT_VECTOR_DIM; d++) y += (int64_t) sum[d] * sum[d] - square_sum[d];
+    return y;
+}
+#endif
+
+#ifdef EVAL_FM_AVX2
+/**
+ * @brief AVX2 version of eval_fm_scalar().
+ *
+ * The sums fit in int16 because their magnitude is at most 46 * 128. A lane of y holds at most
+ * (EVAL_LATENT_VECTOR_DIM / 16) * 2 * (46 * 128)^2, which fits in int32 up to dimension 480. The lanes
+ * are added in int64.
+ */
+static int64_t eval_fm_avx2(const int8_t *latent_vector, const uint16_t *f)
+{
+    enum { N_CHUNK = EVAL_LATENT_VECTOR_DIM / 16 };
+    __m256i sum[N_CHUNK], square_sum[N_CHUNK], y;
+    int32_t lanes[8];
+    int64_t total = 0;
+
+    for (int c = 0; c < N_CHUNK; c++) sum[c] = square_sum[c] = _mm256_setzero_si256();
+
+    NO_UNROLL
+    for (int i = 0; i < EVAL_N_PATTERN_INSTANCE; i++) {
+        const int8_t *v = latent_vector + (size_t) (LATENT_VECTOR_OFFSET[i] + f[i] - FEATURE_OFFSET[i]) * EVAL_LATENT_VECTOR_DIM;
+        for (int c = 0; c < N_CHUNK; c++) {
+            const __m256i x = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) (v + c * 16)));
+            sum[c] = _mm256_add_epi16(sum[c], x);
+#if !EVAL_LATENT_VECTOR_REDUCTION
+            square_sum[c] = _mm256_add_epi32(square_sum[c], _mm256_madd_epi16(x, x));
+#endif
+        }
     }
 
-    return (int64_t)sum_sq - (int64_t)sq_sum;
+    y = _mm256_setzero_si256();
+    for (int c = 0; c < N_CHUNK; c++) y = _mm256_add_epi32(y, _mm256_sub_epi32(_mm256_madd_epi16(sum[c], sum[c]), square_sum[c]));
+
+    _mm256_storeu_si256((__m256i*) lanes, y);
+    for (int c = 0; c < 8; c++) total += lanes[c];
+    return total;
+}
+#endif
+
+#ifdef EVAL_FM_AVX512
+/** AVX-512 version of eval_fm_scalar(), with the same bounds as eval_fm_avx2(). */
+static int64_t eval_fm_avx512(const int8_t *latent_vector, const uint16_t *f)
+{
+    enum { N_CHUNK = EVAL_LATENT_VECTOR_DIM / 32 };
+    __m512i sum[N_CHUNK], square_sum[N_CHUNK], y;
+
+    for (int c = 0; c < N_CHUNK; c++) sum[c] = square_sum[c] = _mm512_setzero_si512();
+
+    NO_UNROLL
+    for (int i = 0; i < EVAL_N_PATTERN_INSTANCE; i++) {
+        const int8_t *v = latent_vector + (size_t) (LATENT_VECTOR_OFFSET[i] + f[i] - FEATURE_OFFSET[i]) * EVAL_LATENT_VECTOR_DIM;
+        for (int c = 0; c < N_CHUNK; c++) {
+            const __m512i x = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*) (v + c * 32)));
+            sum[c] = _mm512_add_epi16(sum[c], x);
+#if !EVAL_LATENT_VECTOR_REDUCTION
+            square_sum[c] = _mm512_add_epi32(square_sum[c], _mm512_madd_epi16(x, x));
+#endif
+        }
+    }
+
+    y = _mm512_setzero_si512();
+    for (int c = 0; c < N_CHUNK; c++) y = _mm512_add_epi32(y, _mm512_sub_epi32(_mm512_madd_epi16(sum[c], sum[c]), square_sum[c]));
+
+    // the 16 lanes can overflow int32 when added together
+    return _mm512_reduce_add_epi64(_mm512_add_epi64(
+        _mm512_cvtepi32_epi64(_mm512_castsi512_si256(y)),
+        _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(y, 1))));
 }
 #endif
 
@@ -1323,19 +1346,18 @@ int eval_accumulate(const Eval *eval)
     const int8_t* latent_vector = EVAL_LATENT_VECTOR[eval->player][fm_phase];
     int64_t interaction;
 
-#if EVAL_LATENT_VECTOR_DIM >= 8 && USE_SIMD && defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(EVAL_FM_AVX512)
     interaction = eval_fm_avx512(latent_vector, f);
-#elif EVAL_LATENT_VECTOR_DIM >= 8 && USE_SIMD && defined(__AVX2__)
+#elif defined(EVAL_FM_AVX2)
     interaction = eval_fm_avx2(latent_vector, f);
-#elif EVAL_LATENT_VECTOR_DIM >= 8 && USE_SIMD && defined(__SSE2__)
-    interaction = eval_fm_sse(latent_vector, f);
 #else
     interaction = eval_fm_scalar(latent_vector, f);
 #endif
 
-    interaction *= 128;
-    interaction /= (EVAL_QUANT_SCALE_LATENT_VECTOR * EVAL_QUANT_SCALE_LATENT_VECTOR * 2);
-    return sum + interaction;
+    // With the latent vector reduction, interaction can be odd, so halving it before the conversion to the unit
+    // of the linear weights would round twice.
+    interaction = divide_round(interaction, 2 * EVAL_QUANT_SCALE_LATENT_VECTOR * EVAL_QUANT_SCALE_LATENT_VECTOR / EVAL_QUANT_SCALE_WEIGHT);
+    return sum + (int) interaction;
 }
 
 /**
