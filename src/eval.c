@@ -494,14 +494,14 @@ static const uint32_t EVAL_N_WEIGHT = 226315;
  *  Overridable at build time, e.g. `DFLAGS=-DEVAL_LATENT_VECTOR_DIM=8`. 0 disables the FM
  *  interaction term entirely, degenerating to the original, stock-Edax-compatible linear model. */
 #ifndef EVAL_LATENT_VECTOR_DIM
-#define EVAL_LATENT_VECTOR_DIM 32
+#define EVAL_LATENT_VECTOR_DIM 128
 #endif
 
 /** Set to 1 for an evaluation file of a model trained with the latent vector reduction. Such a model ties the
  *  latent vectors of symmetric features, so its linear weights hold -0.5 * sum_i ||v_i||^2 and the interaction
- *  term must not subtract it again. */
+ *  term must not subtract it again. A linear model has no latent vectors to reduce. */
 #ifndef EVAL_LATENT_VECTOR_REDUCTION
-#define EVAL_LATENT_VECTOR_REDUCTION 0
+#define EVAL_LATENT_VECTOR_REDUCTION (EVAL_LATENT_VECTOR_DIM > 0)
 #endif
 
 #if EVAL_LATENT_VECTOR_REDUCTION && EVAL_LATENT_VECTOR_DIM == 0

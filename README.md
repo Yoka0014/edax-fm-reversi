@@ -15,26 +15,22 @@ Its main features are:
 
 Let $N$ denote the number of board features, $K$ the latent vector dimension, $v_{i,k} \in \mathbb{Z}$ the quantized (int8) latent vector component for feature $i$ and dimension $k$, and $q_s$ the quantization scale factor.
 
-The evaluation score is:
+The default model is trained with the **latent vector reduction**, which ties the latent vectors of features that are symmetric on the board. Its score, in units of 1/128 disc, is:
+
+$$\text{score} = \mathbf{w} \cdot \mathbf{x} + \frac{128}{2 q_s^2} \sum_{k=1}^{K} \left( \sum_{i=1}^{N} v_{i,k} \right)^2$$
+
+A model trained without the reduction (`LATENT_VECTOR_REDUCTION=0`) uses the standard FM second-order interaction:
 
 $$\text{score} = \mathbf{w} \cdot \mathbf{x} + \frac{128}{2 q_s^2} \sum_{k=1}^{K} \left[ \left( \sum_{i=1}^{N} v_{i,k} \right)^2 - \sum_{i=1}^{N} v_{i,k}^2 \right]$$
 
-The bracketed term is the standard FM second-order interaction. The prefactor $128 / (2 q_s^2)$ dequantizes the result. Defining the dequantized latent vector as
-
-$$\tilde{v}_{i,k} = \frac{v_{i,k}}{q_s},$$
-
-the expression above is equivalent to
-
-$$\mathbf{w} \cdot \mathbf{x} + \frac{1}{2} \sum_{k=1}^{K} \left[ \left( \sum_{i=1}^{N} \tilde{v}_{i,k} \right)^2 - \sum_{i=1}^{N} \tilde{v}_{i,k}^2 \right]$$
-
-up to the integer-arithmetic approximation introduced by the $128$ factor.
+With the reduction, the linear weights $\mathbf{w}$ absorb the self term $-\frac{1}{2} \sum_i \lVert \mathbf{v}_i \rVert^2$. The prefactor $128 / (2 q_s^2)$ dequantizes the interaction, and the engine rounds it to the nearest integer.
 
 **Constants:**
 
 | Symbol | Value | Description |
 |--------|-------|-------------|
 | $N$ | 46 | number of board features |
-| $K$ | 32 | latent vector dimension |
+| $K$ | 128 | latent vector dimension (default) |
 | $q_s$ | 64 | quantization scale factor |
 | — | 892134 | total number of latent vector rows |
 
@@ -52,8 +48,10 @@ The weight file (`eval.dat`) extends the original Edax format by appending the l
 The opponent-side latent vectors are derived at load time by applying the opponent-feature transformation to each row.
 
 ## Installation
-From [the release section of github](https://github.com/abulmo/edax-reversi/releases), you must 7unzip the evaluation weights (`data/eval.dat`) and place it in the same directory as the executable. The weight file must include the FM latent vectors appended after the linear weights (see format above).
+Download the package from [the releases page](https://github.com/Yoka0014/edax-fm-reversi/releases) and unzip it. It holds the Windows executables and the evaluation weights (`data/eval.dat`). Run an executable from the directory that contains `data/`.
 Only 64 bit executables with popcount support are provided.
+
+The latent dimension and the latent vector reduction of a build must match `eval.dat`. The default is 128 dimensions with the reduction. For another model, pass `LATENT_DIM=` and `LATENT_VECTOR_REDUCTION=0` or `1` to `make`. An `eval.dat` from the v4.6 release uses an older format that this version rejects.
 
 ## Run
 
@@ -91,7 +89,7 @@ cd ..
 ./bin/lEdax-x64
 ```
 
-> **Note:** Using `ARCH=x86-64-v4` enables the AVX-512 code path for the FM interaction computation, which processes all 32 latent vector dimensions in a single 512-bit pass. Use `ARCH=x86-64-v3` for the AVX2 path, or omit SIMD flags for the scalar fallback.
+> **Note:** Using `ARCH=x86-64-v4` enables the AVX-512 code path for the FM interaction computation, which processes 32 latent vector dimensions per register and needs a latent dimension that is a multiple of 32. `ARCH=x86-64-v3` selects the AVX2 path (16 dimensions per register). Other builds use the scalar fallback.
 
 ## Document
 
@@ -100,6 +98,11 @@ cd src
 doxygen
 open ../doc/html/index.html
 ```
+## version 4.6.1-fm
+ - a 128-dimensional evaluation function trained with the latent vector reduction.
+ - faster AVX2 and AVX-512 kernels for the interaction term.
+ - latent vectors quantized by 64, in an `eval.dat` of header version 2.
+
 ## version 4.6-fm
 version 4.6-fm extends version 4.6 with a Factorization Machine evaluation layer:
  - adds 32-dimensional quantized latent vectors for 46 board features.
